@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 import argparse
-import concurrent.futures
 import ipaddress
 import logging
 import re
 import shlex
 import subprocess  # nosec B404
 import sys
+import threading
 import time
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -46,13 +47,12 @@ def parse_conf(path: Path) -> dict:
         return tomllib.load(f)
 
 
-def fetch_urls(urls: list[str], timeout: int = 10) -> Iterator[str]:
-    """Fetch all IP lists concurrently and yield stripped lines."""
+def fetch_urls(urls: Iterable[str], timeout: int = 10) -> Iterator[str]:
+    """Fetch IP lists concurrently, yielding lines as each source completes."""
     user_agent_header = {"User-Agent": USER_AGENT}
-
-    # Reuse one session for connection pooling (faster).
-    session = requests.Session()
-    session.headers.update(user_agent_header)
+    thread_local = threading.local()
+    sessions: list[requests.Session] = []
+    sessions_lock = threading.Lock()
 
     def fetch_single(url: str) -> list[str]:
         """Local helper to fetch one URL."""
@@ -60,32 +60,60 @@ def fetch_urls(urls: list[str], timeout: int = 10) -> Iterator[str]:
         if parsed.scheme == "file":
             path = Path(unquote(parsed.path))
             try:
-                content = path.read_text(encoding="utf-8", errors="replace")
-                return content.splitlines()
+                with path.open(encoding="utf-8", errors="replace") as source:
+                    return [line.strip() for line in source if line.strip()]
             except OSError as exc:
                 logging.warning(f"File read error: {url} -> {exc}")
                 return []
 
         try:
-            r = session.get(url, timeout=timeout)
-            # Raise for HTTP errors (404, 500, etc.).
-            r.raise_for_status()
-            return r.text.splitlines()
+            session = getattr(thread_local, "session", None)
+            if session is None:
+                session = requests.Session()
+                session.headers.update(user_agent_header)
+                thread_local.session = session
+                with sessions_lock:
+                    sessions.append(session)
+
+            with session.get(url, timeout=timeout, stream=True) as response:
+                response.raise_for_status()
+                encoding = response.encoding or "utf-8"
+                return [
+                    line.decode(encoding, errors="replace").strip()
+                    for line in response.iter_lines()
+                    if line.strip()
+                ]
         except requests.RequestException as exc:
             logging.warning(f"Download failed: {url} -> {exc}")
             return []
 
-    # Fetch URLs in parallel using 5 worker threads.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-        for lines in executor.map(fetch_single, urls):
-            for line in lines:
-                # Trim and ignore empty lines.
-                if line_stripped := line.strip():
-                    yield line_stripped
+    urls_iter = iter(urls)
+    pending = set()
+    try:
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            for _ in range(5):
+                try:
+                    url = next(urls_iter)
+                except StopIteration:
+                    break
+                pending.add(executor.submit(fetch_single, url))
+
+            while pending:
+                completed, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    yield from future.result()
+                    try:
+                        url = next(urls_iter)
+                    except StopIteration:
+                        continue
+                    pending.add(executor.submit(fetch_single, url))
+    finally:
+        for session in sessions:
+            session.close()
 
 
 def parse_ips(
-    lines: list[str],
+    lines: Iterable[str],
 ) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]]:
     """Parse raw text lines into IPv4 and IPv6 network objects."""
     v4: list[ipaddress.IPv4Network] = []
@@ -102,10 +130,10 @@ def parse_ips(
 
         try:
             net = ipaddress.ip_network(token, strict=False)
-            if net.version == 4:
-                v4.append(net)  # type: ignore
+            if isinstance(net, ipaddress.IPv4Network):
+                v4.append(net)
             else:
-                v6.append(net)  # type: ignore
+                v6.append(net)
         except ValueError:
             # Ignore non-IP tokens.
             continue
@@ -131,17 +159,43 @@ def drop_reserved(
 
 
 def collapse_family(
-    nets: list, version: int, do_optimize: bool = True
+    nets: Iterable[ipaddress.IPv4Network | ipaddress.IPv6Network],
+    version: int,
+    do_optimize: bool = True,
 ) -> tuple[list[str], list[str]]:
     """Deduplicate and optionally merge overlapping networks."""
-    filtered_nets = [n for n in nets if n.version == version]
-    unique_nets = set(filtered_nets)
-    sorted_nets = sorted(list(unique_nets))
-
-    if do_optimize:
-        collapsed = list(ipaddress.collapse_addresses(sorted_nets))
+    if version == 4:
+        if do_optimize:
+            collapsed = ipaddress.collapse_addresses(
+                net for net in nets if isinstance(net, ipaddress.IPv4Network)
+            )
+        else:
+            collapsed = iter(
+                sorted(
+                    {
+                        net
+                        for net in nets
+                        if isinstance(net, ipaddress.IPv4Network)
+                    }
+                )
+            )
+    elif version == 6:
+        if do_optimize:
+            collapsed = ipaddress.collapse_addresses(
+                net for net in nets if isinstance(net, ipaddress.IPv6Network)
+            )
+        else:
+            collapsed = iter(
+                sorted(
+                    {
+                        net
+                        for net in nets
+                        if isinstance(net, ipaddress.IPv6Network)
+                    }
+                )
+            )
     else:
-        collapsed = sorted_nets
+        collapsed = iter(())
 
     hosts: list[str] = []
     nets_out: list[str] = []
@@ -223,7 +277,7 @@ def _run_nft_inline(nft_cmd: str, payload: str) -> subprocess.CompletedProcess:
     )
 
 
-def apply_ruleset(ruleset: str, nft_cmd: str, verbose: bool = False) -> None:
+def apply_ruleset(ruleset: str, nft_cmd: str) -> None:
     """Apply the ruleset globally, with a graceful element-by-element fallback."""
     result = _run_nft_inline(nft_cmd, ruleset)
     if result.returncode == 0:
@@ -426,8 +480,7 @@ def main() -> None:
     do_optimize_cidr: bool = cfg.get("DO_OPTIMIZE_CIDR", True)
     nft_cmd: str = args.nft or cfg.get("NFT", "nft")
 
-    raw_lines = list(fetch_urls(urls))
-    v4, v6 = parse_ips(raw_lines)
+    v4, v6 = parse_ips(fetch_urls(urls))
     v4, v6 = drop_reserved(v4, v6)
 
     v4_hosts, v4_nets = collapse_family(v4, 4, do_optimize=do_optimize_cidr)
@@ -451,7 +504,7 @@ def main() -> None:
 
     should_apply = args.apply if args.apply is not None else (not dry_run)
     if should_apply:
-        apply_ruleset(ruleset, nft_cmd=nft_cmd, verbose=verbose)
+        apply_ruleset(ruleset, nft_cmd=nft_cmd)
 
 
 if __name__ == "__main__":
